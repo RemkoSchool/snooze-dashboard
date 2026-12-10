@@ -41,7 +41,7 @@
   button.on { background:var(--purple); color:#fff; box-shadow:none; }
   button.busy { opacity:.6; }
   button:disabled { opacity:.35; cursor:default; transform:none; }
-  input[type=password] { flex:2; min-width:150px; padding:12px 16px; border:2px solid var(--line); border-radius:30px; font:inherit; }
+  input[type=password], input[type=text] { flex:2; min-width:150px; padding:12px 16px; border:2px solid var(--line); border-radius:30px; font:inherit; }
   input[type=range] { flex:1; accent-color:var(--purple); }
 
   /* verbindingsbalk: in één oogopslag wakker, slaapt of los */
@@ -78,6 +78,8 @@
   .hidden { display:none !important; }
   select { flex:1; padding:12px 16px; border:2px solid var(--line); border-radius:30px; font:inherit; background:#fff; }
   .note { color:var(--muted); font-size:.9rem; margin-top:8px; }
+  #console_out { background:var(--ink); color:#ece6ef; height:280px; overflow:auto; border-radius:12px; padding:10px 12px;
+                 margin:0 0 10px; font:13px/1.35 ui-monospace, Consolas, monospace; white-space:pre-wrap; word-break:break-word; }
   .debugbadge { margin-top:8px; display:inline-block; padding:3px 12px; border-radius:30px; background:var(--yellow); font-weight:700; font-size:.85rem; }
 </style>
 </head>
@@ -180,7 +182,23 @@
       </dl>
       <div class="note">Meet accu, stroom, laden en afspelen naar de microSD, per laad- en ontlaadbeurt een eigen bestand.
         De snooze slaapt dan niet vanzelf, alleen bij een lege accu of met Slapen.
-        Ophalen via Wi-Fi: <code>python tools/snooze_remote.py &lt;IP&gt; --logs metingen</code></div>
+        Ophalen via Wi-Fi (aan de lader): <code>python tools/snooze_remote.py &lt;IP&gt; --logs metingen</code></div>
+    </div>
+
+    <div class="card">
+      <h2>Console</h2>
+      <pre id="console_out"></pre>
+      <div class="row">
+        <input id="console_in" type="text" placeholder="commando, bv. help, status of sd" autocomplete="off" spellcheck="false">
+        <button id="console_send">Stuur</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="alt" id="console_logs">Logregels</button>
+        <button class="alt" id="console_clear">Leegmaken</button>
+      </div>
+      <div class="note">Dezelfde commando's als de UART-console, via Bluetooth. Pijltje omhoog voor het vorige commando.
+        Logregels: alles wat de snooze logt komt hier ook (kost wat extra stroom).
+        Via Wi-Fi alleen nog meekijken en OTA: <code>python tools/snooze_remote.py &lt;IP&gt;</code></div>
     </div>
   </div>
 </main>
@@ -191,10 +209,14 @@
 const SERVICE = "b5f90001-3b1c-4d8e-9a4f-2c7e1d6a9b30";
 const COMMAND = "b5f90002-3b1c-4d8e-9a4f-2c7e1d6a9b30";
 const STATUS  = "b5f90003-3b1c-4d8e-9a4f-2c7e1d6a9b30";
+const CONSOLE = "b5f90004-3b1c-4d8e-9a4f-2c7e1d6a9b30";
 const STATES = { AAN: "Wakker, speelt niets", SPEELT: "Speelt", PAUZE: "Pauze", LADEN: "Aan de lader", BLUETOOTH: "Telefoon speelt af" };
 
 const $ = id => document.getElementById(id);
-let device, commandChar, statusChar, status = null, password = "";
+let device, commandChar, statusChar, consoleChar, status = null, password = "";
+let logsOn = false;                         // logregels in de console, opnieuw aanzetten na opnieuw verbinden
+const history = []; let historyPos = 0;
+const decoder = new TextDecoder();
 let mode = "off";          // off, connecting, online, sleeping, paused
 let pollTimer, retryTimer, expect = null;
 
@@ -257,10 +279,17 @@ async function open() {
   const service = await (await device.gatt.connect()).getPrimaryService(SERVICE);
   commandChar = await service.getCharacteristic(COMMAND);
   statusChar = await service.getCharacteristic(STATUS);
+  consoleChar = null;
+  try {                                       // oudere software heeft nog geen console
+    consoleChar = await service.getCharacteristic(CONSOLE);
+    consoleChar.addEventListener("characteristicvaluechanged", e => consoleAdd(decoder.decode(e.target.value, { stream: true })));
+    await consoleChar.startNotifications();
+  } catch (e) { consoleChar = null; consoleAdd("(deze software heeft nog geen console via Bluetooth)\n"); }
   jobs.length = 0;
   status = null;
   setConn("online", "Verbonden met " + device.name, password ? "Inloggen..." : "Vul het wachtwoord in.");
   if (password) send("pw " + password);
+  if (password && logsOn) send("logs on");
   clearInterval(pollTimer);
   pollTimer = setInterval(poll, 1000);
   setTimeout(poll, 400);
@@ -324,6 +353,37 @@ $("repeat").onclick = () => command("set repeat " + (status.repeat == 1 ? 2 : 1)
 $("locked").onclick = () => command("set locked " + (status.locked ? 0 : 1), null, "locked");
 $("bt_audio").onclick = () => command("set bt_audio " + (status.bt_audio ? 0 : 1), null, "bt_audio");
 $("wifi_on").onclick = () => command("wifi " + (status.wifi_on ? "off" : "on"), null, "wifi_on");
+// ---------- console ----------
+function consoleAdd(text) {
+  const out = $("console_out");
+  const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 20;
+  out.textContent = (out.textContent + text.replace(/\x1b\[[0-9;]*m/g, "")).slice(-60000);   // kleurcodes van de log weg
+  if (atBottom) out.scrollTop = out.scrollHeight;
+}
+function consoleSend() {
+  const text = $("console_in").value.trim();
+  if (!text) return;
+  history.push(text); historyPos = history.length;
+  $("console_in").value = "";
+  consoleAdd("> " + text + "\n");
+  $("console_out").scrollTop = $("console_out").scrollHeight;
+  send(text);
+  setTimeout(poll, 400);
+}
+$("console_send").onclick = consoleSend;
+$("console_in").onkeydown = e => {
+  if (e.key === "Enter") consoleSend();
+  if (e.key === "ArrowUp" && historyPos > 0) { $("console_in").value = history[--historyPos]; e.preventDefault(); }
+  if (e.key === "ArrowDown") { historyPos = Math.min(history.length, historyPos + 1); $("console_in").value = history[historyPos] || ""; e.preventDefault(); }
+};
+$("console_logs").onclick = () => {
+  logsOn = !logsOn;
+  send(logsOn ? "logs on" : "logs off");
+  $("console_logs").classList.toggle("on", logsOn);
+  $("console_logs").textContent = logsOn ? "Logregels aan" : "Logregels";
+};
+$("console_clear").onclick = () => { $("console_out").textContent = ""; };
+
 $("debug").onclick = () => command(status.debug ? "log off" : "log on " + $("log_s").value, null, "debug");
 $("log_s").onchange = () => { if (status.debug) command("log on " + $("log_s").value, null, "log_s"); };
 
@@ -353,7 +413,7 @@ function checkExpect() {
   if (expect.what === "repeat" && s.repeat !== b.repeat) done = s.repeat == 1 ? "Herhaalt dit nummer" : "Herhaalt de hele lijst";
   if (expect.what === "locked" && s.locked !== b.locked) done = s.locked ? "Op slot" : "Van het slot";
   if (expect.what === "bt_audio" && s.bt_audio !== b.bt_audio) done = s.bt_audio ? "Muziek van telefoon aan" : "Muziek van telefoon uit (zuinig)";
-  if (expect.what === "wifi_on" && s.wifi_on !== b.wifi_on) done = s.wifi_on ? "Wi-Fi aan (zuinige stand)" : "Wi-Fi uit";
+  if (expect.what === "wifi_on" && s.wifi_on !== b.wifi_on) done = s.wifi_on ? (s.charger === "unplugged" ? "Wi-Fi aan voor meekijken, gaat vanzelf weer uit" : "Wi-Fi aan") : "Wi-Fi uit";
   if (expect.what === "debug" && s.debug !== b.debug) done = s.debug ? "Meetmodus aan" : "Meetmodus uit, alles weggeschreven";
   if (expect.what === "log_s" && s.log_s !== b.log_s) done = "Meting elke " + intervalText(s.log_s);
   if (done) {
@@ -414,7 +474,8 @@ function show() {
   $("version").textContent = s.version;
 
   $("wifi_on").classList.toggle("on", !!s.wifi_on);
-  $("wifi_on").textContent = s.wifi_on ? "Wi-Fi aan" : "Wi-Fi uit";
+  // op de accu staat de Wi-Fi uit (tikken in de muziek), aanzetten geeft een meekijkvenster van 10 min
+  $("wifi_on").textContent = s.wifi_on ? "Wi-Fi aan" : (s.charger === "unplugged" ? "Wi-Fi even aan (meekijken)" : "Wi-Fi uit");
   $("debug").classList.toggle("on", !!s.debug);
   $("debug").textContent = s.debug ? "Meetmodus aan" : "Meetmodus uit";
   $("debug_badge").classList.toggle("hidden", !s.debug);
