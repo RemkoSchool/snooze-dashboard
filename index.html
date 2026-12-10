@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<!--
+  Dashboard voor de Qwiek.snooze via Bluetooth Low Energy (Web Bluetooth).
+  Werkt in Chrome of Edge op laptop en Android. Op een iPhone alleen met de app Bluefy.
+  Web Bluetooth werkt alleen via https:// of http://localhost, niet door het bestand dubbel te klikken:
+      python -m http.server 8000      (in de map dashboard), daarna http://localhost:8000
+  Wachtwoord = REMOTE_PASSWORD uit main/secrets.h. Het blijft alleen in het geheugen van de pagina
+  (voor opnieuw inloggen als de snooze wakker wordt), niet in de browser opgeslagen.
+  Let op: BLE-verkeer is niet versleuteld, het wachtwoord gaat leesbaar door de lucht (bereik ongeveer 10 m).
+  Kleuren en lettertype naar de huisstijl van qwiek.eu.
+-->
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwiek.snooze dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Source+Sans+Pro:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --purple:#521C60; --purple-2:#67257a; --yellow:#FFD000; --yellow-hover:#E5B800;
+    --ink:#181c20; --muted:#6f6475; --lilac:#f3eef5; --lilac-2:#ece6ef; --line:#d8cfdd;
+    --green:#2e9d5b; --red:#c0392b; --grey:#9a92a0;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font:17px/1.45 "Source Sans Pro", system-ui, sans-serif; color:var(--ink); background:#fff; }
+  header { background:var(--purple); color:#fff; padding:18px 20px; }
+  header h1 { margin:0; font-size:1.6rem; font-weight:700; letter-spacing:.2px; }
+  header h1 span { color:var(--yellow); }
+  header p { margin:2px 0 0; opacity:.8; font-size:.95rem; }
+  main { max-width:560px; margin:auto; padding:16px; }
+  .card { background:var(--lilac); border-radius:16px; padding:16px 18px; margin-bottom:14px; }
+  .card h2 { margin:0 0 10px; font-size:.85rem; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); font-weight:600; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  button { flex:1; min-width:64px; padding:13px 16px; border:none; border-radius:30px; font:inherit; font-weight:600;
+           background:var(--yellow); color:var(--ink); cursor:pointer; transition:background .15s, transform .05s; }
+  button:hover { background:var(--yellow-hover); }
+  button:active { transform:scale(.97); }
+  button.alt { background:#fff; color:var(--purple); box-shadow:inset 0 0 0 2px var(--purple); }
+  button.alt:hover { background:var(--lilac-2); }
+  button.on { background:var(--purple); color:#fff; box-shadow:none; }
+  button.busy { opacity:.6; }
+  button:disabled { opacity:.35; cursor:default; transform:none; }
+  input[type=password] { flex:2; min-width:150px; padding:12px 16px; border:2px solid var(--line); border-radius:30px; font:inherit; }
+  input[type=range] { flex:1; accent-color:var(--purple); }
+
+  /* verbindingsbalk: in één oogopslag wakker, slaapt of los */
+  #conn { display:flex; align-items:center; gap:12px; padding:14px 18px; border-radius:16px; margin-bottom:14px;
+          background:var(--lilac-2); font-weight:600; }
+  #conn .dot { width:14px; height:14px; border-radius:50%; background:var(--grey); flex:none; }
+  #conn.ok .dot { background:var(--green); box-shadow:0 0 0 4px #2e9d5b33; }
+  #conn.wait .dot { background:var(--yellow); animation:pulse 1s infinite; }
+  #conn.off { background:#eee; color:#555; }
+  #conn.off .dot { background:var(--red); }
+  #conn small { display:block; font-weight:400; color:var(--muted); }
+  @keyframes pulse { 50% { opacity:.3; } }
+
+  /* nu aan het spelen */
+  #now .state { display:inline-block; padding:3px 12px; border-radius:30px; background:var(--purple); color:#fff; font-size:.85rem; font-weight:600; }
+  #now .state.idle { background:var(--grey); }
+  #now .title { font-size:1.35rem; font-weight:700; margin:8px 0 2px; word-break:break-word; }
+  #now .sub { color:var(--muted); }
+  #now.flash { animation:flash .8s; }
+  @keyframes flash { 0% { box-shadow:0 0 0 0 var(--yellow); } 30% { box-shadow:0 0 0 6px var(--yellow); } 100% { box-shadow:0 0 0 0 transparent; } }
+  .locked { margin-top:8px; color:var(--red); font-weight:700; }
+
+  .bar { height:10px; background:#fff; border-radius:10px; overflow:hidden; margin:6px 0 2px; }
+  .bar div { height:100%; background:var(--purple); width:0; transition:width .4s; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:3px 14px; margin:0; }
+  dt { color:var(--muted); }
+  dd { margin:0; font-variant-numeric:tabular-nums; }
+
+  #toast { position:fixed; left:50%; bottom:20px; transform:translateX(-50%) translateY(120px); transition:transform .25s;
+           background:var(--ink); color:#fff; padding:12px 20px; border-radius:30px; font-weight:600; max-width:90vw; }
+  #toast.show { transform:translateX(-50%) translateY(0); }
+  #toast.good { background:var(--green); }
+  #toast.bad { background:var(--red); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Qwiek<span>.</span>snooze</h1>
+  <p>Dashboard via Bluetooth</p>
+</header>
+
+<main>
+  <div id="conn" class="off"><div class="dot"></div><div><span id="conn_text">Niet verbonden</span><small id="conn_sub">Druk op Verbinden en kies de snooze.</small></div></div>
+
+  <div class="card" id="login_card">
+    <div class="row">
+      <button id="connect">Verbinden</button>
+      <input id="password" type="password" placeholder="Wachtwoord" autocomplete="off">
+      <button id="login" class="alt" disabled>Inloggen</button>
+    </div>
+  </div>
+
+  <div id="controls" class="hidden">
+    <div class="card" id="now">
+      <span class="state" id="state">-</span>
+      <div class="title" id="title">-</div>
+      <div class="sub" id="where">-</div>
+      <div class="locked hidden" id="locked_text">Op slot: de knoppen op de snooze doen niets</div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <button data-cmd="prev" data-expect="track" data-label="Vorige nummer">⏮</button>
+        <button id="playpause">▶</button>
+        <button data-cmd="next" data-expect="track" data-label="Volgende nummer">⏭</button>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <span>🔈</span><input type="range" id="volume" min="0" max="100" step="5"><span id="volume_text" style="min-width:3em">-</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Afspelen</h2>
+      <div class="row">
+        <button class="alt" data-cmd="playlist next" data-expect="playlist" data-label="Volgende afspeellijst">Volgende lijst</button>
+        <button class="alt" id="repeat">Herhaal 1 nummer</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="alt" id="locked">Slot</button>
+        <button class="alt" data-cmd="sleep" data-label="Slapen">Slapen</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Accu</h2>
+      <div class="row" style="justify-content:space-between"><strong id="battery">-</strong><span id="tte" class="sub">-</span></div>
+      <div class="bar"><div id="battery_bar"></div></div>
+      <dl style="margin-top:8px">
+        <dt>Stroom</dt><dd id="current">-</dd>
+        <dt>Spanning</dt><dd id="voltage">-</dd>
+        <dt>Temperatuur</dt><dd id="temp">-</dd>
+        <dt>Lader</dt><dd id="charger">-</dd>
+      </dl>
+    </div>
+
+    <div class="card">
+      <h2>Verbindingen</h2>
+      <dl>
+        <dt>Telefoon</dt><dd id="phone">-</dd>
+        <dt>Wi-Fi</dt><dd id="wifi">-</dd>
+        <dt>Downloaden</dt><dd id="download">-</dd>
+        <dt>Klok</dt><dd id="clock">-</dd>
+        <dt>Aan sinds</dt><dd id="uptime">-</dd>
+        <dt>Software</dt><dd id="version">-</dd>
+      </dl>
+      <div class="row" style="margin-top:12px">
+        <button class="alt" id="bt_audio">Muziek van telefoon</button>
+        <button class="alt" data-cmd="bt pair" data-label="Koppelen aan, 2 minuten">Telefoon koppelen</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="alt" id="pause">Pauze (Bluetooth los, zuinig)</button>
+      </div>
+    </div>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+// UUID's uit main/bt/ble.c
+const SERVICE = "b5f90001-3b1c-4d8e-9a4f-2c7e1d6a9b30";
+const COMMAND = "b5f90002-3b1c-4d8e-9a4f-2c7e1d6a9b30";
+const STATUS  = "b5f90003-3b1c-4d8e-9a4f-2c7e1d6a9b30";
+const STATES = { AAN: "Wakker, speelt niets", SPEELT: "Speelt", PAUZE: "Pauze", LADEN: "Aan de lader", BLUETOOTH: "Telefoon speelt af" };
+
+const $ = id => document.getElementById(id);
+let device, commandChar, statusChar, status = null, password = "";
+let mode = "off";          // off, connecting, online, sleeping, paused
+let pollTimer, retryTimer, expect = null;
+
+// ---------- één BLE-opdracht tegelijk, zonder wachtrij van statusvragen ----------
+// Knoppen gaan altijd voor. Een statusvraag wordt overgeslagen als er al iets loopt,
+// zo kan er nooit een stapel ontstaan die pas veel later wordt afgewerkt.
+const jobs = [];
+let running = false;
+function run(job, key) {
+  if (key) {                                   // van hetzelfde soort (volume) alleen de laatste
+    const i = jobs.findIndex(j => j.key === key);
+    if (i >= 0) jobs.splice(i, 1);
+  }
+  jobs.push({ job, key });
+  pump();
+}
+async function pump() {
+  if (running) return;
+  running = true;
+  while (jobs.length) {
+    try { await jobs.shift().job(); } catch (e) { console.warn(e); }
+  }
+  running = false;
+}
+function send(text, key) { run(() => commandChar.writeValueWithResponse(new TextEncoder().encode(text)), key); }
+function poll() {
+  if (mode !== "online" || running || jobs.length) return;
+  run(async () => {
+    const value = await statusChar.readValue();
+    status = JSON.parse(new TextDecoder().decode(value));
+    show();
+  });
+}
+
+// ---------- verbinden, opnieuw verbinden, pauze ----------
+function setConn(newMode, text, sub) {
+  mode = newMode;
+  $("conn").className = { online: "ok", connecting: "wait", sleeping: "off", off: "off", paused: "" }[newMode];
+  $("conn_text").textContent = text;
+  $("conn_sub").textContent = sub || "";
+  const live = newMode === "online" && status && status.login;
+  document.querySelectorAll("#controls button, #controls input").forEach(b => {
+    if (b.id !== "pause") b.disabled = !live;
+  });
+}
+
+$("connect").onclick = async () => {
+  if (!navigator.bluetooth) return setConn("off", "Deze browser kan geen Bluetooth", "Gebruik Chrome of Edge, op een iPhone de app Bluefy.");
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.addEventListener("gattserverdisconnected", lost);
+    await open();
+    $("login").disabled = false;
+    $("password").focus();
+  } catch (e) { setConn("off", "Niet verbonden", e.message); }
+};
+
+async function open() {
+  setConn("connecting", "Verbinden met " + device.name + "...");
+  const service = await (await device.gatt.connect()).getPrimaryService(SERVICE);
+  commandChar = await service.getCharacteristic(COMMAND);
+  statusChar = await service.getCharacteristic(STATUS);
+  jobs.length = 0;
+  status = null;
+  setConn("online", "Verbonden met " + device.name, password ? "Inloggen..." : "Vul het wachtwoord in.");
+  if (password) send("pw " + password);
+  clearInterval(pollTimer);
+  pollTimer = setInterval(poll, 1000);
+  setTimeout(poll, 400);
+}
+
+$("login").onclick = () => {
+  password = $("password").value;
+  $("password").value = "";
+  send("pw " + password);
+  setTimeout(poll, 400);
+};
+$("password").onkeydown = e => { if (e.key === "Enter") $("login").click(); };
+
+// Verbinding weg zonder dat wij dat wilden: de snooze slaapt of is buiten bereik.
+// Elke 5 s opnieuw proberen, met het onthouden wachtwoord.
+function lost() {
+  clearInterval(pollTimer);
+  if (mode === "paused") return;
+  setConn("sleeping", "Snooze slaapt of is uit", "Elke 5 seconden opnieuw proberen. Druk op een knop van de snooze om hem te wekken.");
+  $("controls").classList.add("hidden");
+  clearInterval(retryTimer);
+  retryTimer = setInterval(async () => {
+    if (mode !== "sleeping" || device.gatt.connected) return;
+    try { await open(); clearInterval(retryTimer); } catch (e) { if (mode === "connecting") setConn("sleeping", "Snooze slaapt of is uit", "Elke 5 seconden opnieuw proberen. Druk op een knop van de snooze om hem te wekken."); }
+  }, 5000);
+}
+
+// Pauze: Bluetooth los, de snooze hoeft niets te sturen of te ontvangen (zuiniger).
+$("pause").onclick = async () => {
+  if (mode !== "paused") {
+    clearInterval(pollTimer);
+    clearInterval(retryTimer);
+    setConn("paused", "Gepauzeerd", "Bluetooth is los. Druk op Verder om weer te verbinden.");
+    device.gatt.disconnect();
+    $("pause").textContent = "Verder";
+    $("pause").disabled = false;
+    return;
+  }
+  $("pause").textContent = "Pauze (Bluetooth los, zuinig)";
+  try { await open(); } catch (e) { lost(); }
+};
+
+// ---------- knoppen ----------
+// expect: wat er moet veranderen, zodat je ziet dat het gewerkt heeft
+function command(text, label, what, key) {
+  if (what === "track" && status && status.phone) { label = label + ": naar de telefoon gestuurd"; what = null; }
+  if (label) toast(label + (what ? "..." : ""), what ? "" : "good");
+  if (what) expect = { what, label, before: status ? { ...status } : {}, until: Date.now() + 5000 };
+  send(text, key);
+  setTimeout(poll, 250);
+}
+document.querySelectorAll("[data-cmd]").forEach(b =>
+  b.onclick = () => command(b.dataset.cmd, b.dataset.label, b.dataset.expect));
+$("playpause").onclick = () => {
+  const playing = status.state === "SPEELT" || status.state === "BLUETOOTH";
+  command(playing ? "pause" : "play", playing ? "Pauze" : "Afspelen", "state");
+};
+$("volume").oninput = () => { $("volume_text").textContent = $("volume").value + " %"; };
+$("volume").onchange = () => command("vol " + $("volume").value, null, null, "vol");
+$("repeat").onclick = () => command("set repeat " + (status.repeat == 1 ? 2 : 1), null, "repeat");   // 1 = dit nummer, 2 = hele lijst
+$("locked").onclick = () => command("set locked " + (status.locked ? 0 : 1), null, "locked");
+$("bt_audio").onclick = () => command("set bt_audio " + (status.bt_audio ? 0 : 1), null, "bt_audio");
+
+// ---------- tonen ----------
+let toastTimer;
+function toast(text, kind) {
+  $("toast").textContent = text;
+  $("toast").className = "show " + (kind || "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").className = "", 2500);
+}
+
+function minutes(m) {
+  if (m < 0) return "meer dan 4 dagen";
+  return m >= 60 ? `${Math.floor(m / 60)} u ${m % 60} min` : `${m} min`;
+}
+
+function checkExpect() {
+  if (!expect) return;
+  const b = expect.before, s = status;
+  let done = null;
+  if (expect.what === "track" && (s.track !== b.track || s.track_name !== b.track_name)) done = `Nu: ${s.track}/${s.tracks} ${s.track_name}`;
+  if (expect.what === "playlist" && s.playlist !== b.playlist) done = `Lijst ${s.playlist}: ${s.playlist_name}`;
+  if (expect.what === "state" && s.state !== b.state) done = STATES[s.state] || s.state;
+  if (expect.what === "repeat" && s.repeat !== b.repeat) done = s.repeat == 1 ? "Herhaalt dit nummer" : "Herhaalt de hele lijst";
+  if (expect.what === "locked" && s.locked !== b.locked) done = s.locked ? "Op slot" : "Van het slot";
+  if (expect.what === "bt_audio" && s.bt_audio !== b.bt_audio) done = s.bt_audio ? "Muziek van telefoon aan" : "Muziek van telefoon uit (zuinig)";
+  if (done) {
+    toast("✓ " + done, "good");
+    if (expect.what === "track" || expect.what === "playlist") { $("now").classList.remove("flash"); void $("now").offsetWidth; $("now").classList.add("flash"); }
+    expect = null;
+  } else if (Date.now() > expect.until) {
+    // met een telefoon verbonden verandert er op de snooze niets: dat ging naar de telefoon
+    toast(s.phone ? "Doorgestuurd naar de telefoon" : "Geen reactie van de snooze", s.phone ? "good" : "bad");
+    expect = null;
+  }
+}
+
+function show() {
+  if (!status.login) {
+    $("controls").classList.add("hidden");
+    $("login_card").classList.remove("hidden");
+    setConn("online", "Verbonden, niet ingelogd", password ? "Wachtwoord klopt niet." : "Vul het wachtwoord in.");
+    return;
+  }
+  const s = status;
+  $("controls").classList.remove("hidden");
+  $("login_card").classList.add("hidden");
+  setConn("online", "Verbonden met " + device.name, STATES[s.state] || s.state);
+
+  const playing = s.state === "SPEELT" || s.state === "BLUETOOTH";
+  $("state").textContent = STATES[s.state] || s.state;
+  $("state").classList.toggle("idle", !playing);
+  if (s.state === "BLUETOOTH") {
+    $("title").textContent = "Muziek van de telefoon";
+    $("where").textContent = "Knoppen gaan naar de telefoon";
+  } else {
+    $("title").textContent = s.track_name ? s.track_name.replace(/\.mp3$/i, "") : "Nog niets gespeeld";
+    $("where").textContent = s.playlists ? `Lijst ${s.playlist} van ${s.playlists}: ${s.playlist_name} · nummer ${s.track} van ${s.tracks}` : "Lijsten worden gelezen bij het eerste afspelen";
+  }
+  $("locked_text").classList.toggle("hidden", !s.locked);
+  $("playpause").textContent = playing ? "⏸" : "▶";
+  if (document.activeElement !== $("volume")) { $("volume").value = s.volume; $("volume_text").textContent = s.volume + " %"; }
+
+  $("repeat").classList.toggle("on", s.repeat == 1);
+  $("locked").classList.toggle("on", !!s.locked);
+  $("locked").textContent = s.locked ? "Op slot" : "Slot";
+  $("bt_audio").classList.toggle("on", !!s.bt_audio);
+
+  $("battery").textContent = s.battery + " %";
+  $("battery_bar").style.width = Math.max(0, Math.min(100, s.battery)) + "%";
+  $("tte").textContent = s.current < 0 ? "leeg over " + minutes(s.tte) : (s.ttf >= 0 ? "vol over " + minutes(s.ttf) : "laden");
+  $("current").textContent = `${s.current} mA ` + (s.current < 0 ? "(ontladen)" : "(laden)");
+  $("voltage").textContent = (s.voltage || 0).toFixed(2) + " V";
+  $("temp").textContent = s.temp + " °C";
+  $("charger").textContent = s.charger;
+
+  $("phone").textContent = s.bt_audio ? ["niet verbonden", "verbonden", "speelt muziek"][s.phone] : "uit (zuinig)";
+  $("wifi").textContent = s.wifi || "uit";
+  $("download").textContent = s.download;
+  $("clock").textContent = s.clock;
+  $("uptime").textContent = minutes(s.uptime);
+  $("version").textContent = s.version;
+  checkExpect();
+}
+</script>
+</body>
+</html>
